@@ -5,7 +5,6 @@ import plotly.express as px
 from pymoo.core.problem import ElementwiseProblem
 from pymoo.optimize import minimize
 from pymoo.algorithms.moo.nsga2 import NSGA2
-from pymoo.operators.sampling.rnd import FloatRandomSampling
 from pymoo.operators.crossover.sbx import SBX
 from pymoo.operators.mutation.pm import PolynomialMutation
 import datetime
@@ -84,6 +83,10 @@ if 'demandas' not in st.session_state:
 # --- SIDEBAR: CONFIGURAÇÕES ---
 st.sidebar.header("⚙️ Parâmetros do Sistema")
 tamanho_barra = st.sidebar.number_input("Tamanho da Barra (mm)", value=6000, min_value=1)
+espessura_corte = st.sidebar.number_input(
+    "Espessura do Corte (mm)", value=0.0, min_value=0.0, max_value=20.0, step=0.5,
+    help="Material consumido pelo disco entre uma peça e outra. Use 0 para ignorar.",
+)
 
 with st.sidebar.form("form_add"):
     st.write("### Adicionar Peça")
@@ -106,29 +109,47 @@ else:
     st.info("A lista está vazia. Adicione peças na barra lateral.")
 
 # --- LÓGICA DO PROBLEMA (GA) ---
+def alocar(pecas, limite, espessura=0.0):
+    """Distribui as peças, na ordem dada, na primeira barra em que cabem (First Fit).
+
+    Cada peça ocupa comprimento + espessura do corte. Somar uma espessura ao limite
+    equivale a cobrar apenas os cortes entre as peças: n peças exigem n - 1 cortes.
+    """
+    barras, usados = [], []
+    for peca in pecas:
+        for i, usado in enumerate(usados):
+            if usado + peca + espessura <= limite + espessura + 1e-9:
+                barras[i].append(peca)
+                usados[i] += peca + espessura
+                break
+        else:
+            barras.append([peca])
+            usados.append(peca + espessura)
+    return barras
+
+
 class ProblemaCorte(ElementwiseProblem):
-    def __init__(self, pecas, limite):
+    def __init__(self, pecas, limite, espessura=0.0):
         self.pecas = pecas
         self.limite = limite
-        super().__init__(n_var=len(pecas), n_obj=1, n_constr=0, xl=0, xu=1)
+        self.espessura = espessura
+        super().__init__(n_var=len(pecas), n_obj=1, xl=0, xu=1)
 
     def _evaluate(self, x, out, *args, **kwargs):
-        indices = np.argsort(x)
-        barras = []
-        for idx in indices:
-            peca = self.pecas[idx]
-            foi_alocada = False
-            for i in range(len(barras)):
-                if barras[i] + peca <= self.limite:
-                    barras[i] += peca
-                    foi_alocada = True
-                    break
-            if not foi_alocada:
-                barras.append(peca)
-        out["F"] = [len(barras)]
+        ordem = [self.pecas[i] for i in np.argsort(x)]
+        out["F"] = [len(alocar(ordem, self.limite, self.espessura))]
+
+# --- VALIDAÇÃO ---
+pecas_invalidas = [t for t in st.session_state.demandas if t > tamanho_barra]
+if pecas_invalidas:
+    st.error(
+        f"Peças maiores que a barra de {tamanho_barra} mm: "
+        + ", ".join(f"{t} mm" for t in sorted(pecas_invalidas))
+        + ". Ajuste a lista ou o tamanho da barra."
+    )
 
 # --- BOTÃO DE EXECUÇÃO ---
-if st.button("🚀 Iniciar Otimização IA") and st.session_state.demandas:
+if st.button("🚀 Iniciar Otimização IA", disabled=bool(pecas_invalidas)) and st.session_state.demandas:
     
     # Preparar dados para o algoritmo
     pecas_sistema = []
@@ -138,20 +159,16 @@ if st.button("🚀 Iniciar Otimização IA") and st.session_state.demandas:
     with st.spinner('A IA está processando as melhores combinações...'):
         # 1. Baseline FFD (Heurística Humana)
         pecas_ord = sorted(pecas_sistema, reverse=True)
-        barras_ffd = []
-        for p in pecas_ord:
-            fit = False
-            for b in barras_ffd:
-                if sum(b) + p <= tamanho_barra:
-                    b.append(p)
-                    fit = True
-                    break
-            if not fit: barras_ffd.append([p])
-        val_ffd = len(barras_ffd)
+        val_ffd = len(alocar(pecas_ord, tamanho_barra, espessura_corte))
 
         # 2. IA GA Solver via Pymoo
-        problem = ProblemaCorte(pecas_sistema, tamanho_barra)
-        algorithm = NSGA2(pop_size=200, sampling=FloatRandomSampling(), 
+        problem = ProblemaCorte(pecas_sistema, tamanho_barra, espessura_corte)
+        # A solução FFD entra na população inicial: o resultado nunca é pior que ela
+        n_pecas = len(pecas_sistema)
+        populacao = np.random.default_rng(42).random((200, n_pecas))
+        ordem_ffd = np.argsort(-np.array(pecas_sistema), kind="stable")
+        populacao[0, ordem_ffd] = np.arange(n_pecas) / n_pecas
+        algorithm = NSGA2(pop_size=200, sampling=populacao, 
                           crossover=SBX(prob=0.9, eta=15), 
                           mutation=PolynomialMutation(prob=0.1, eta=15))
         
@@ -173,17 +190,9 @@ if st.button("🚀 Iniciar Otimização IA") and st.session_state.demandas:
     # --- MAPA DE NESTING INTERATIVO ---
     st.write("### 🏗️ Mapa de Corte Detalhado")
     
-    barras_ga_final = []
-    for idx in indices_finais:
-        if idx < len(pecas_sistema):
-            p = pecas_sistema[idx]
-            fit = False
-            for b in barras_ga_final:
-                if sum(b) + p <= tamanho_barra:
-                    b.append(p)
-                    fit = True
-                    break
-            if not fit: barras_ga_final.append([p])
+    barras_ga_final = alocar(
+        [pecas_sistema[i] for i in indices_finais], tamanho_barra, espessura_corte
+    )
 
     fig_nesting = go.Figure()
     unique_sizes = sorted(list(set(pecas_sistema)))
@@ -192,7 +201,15 @@ if st.button("🚀 Iniciar Otimização IA") and st.session_state.demandas:
 
     for i, barra in enumerate(barras_ga_final):
         curr_x = 0
-        for p in barra:
+        for n, p in enumerate(barra):
+            if n and espessura_corte:
+                fig_nesting.add_trace(go.Bar(
+                    y=[f"Barra {i+1}"], x=[espessura_corte], orientation='h',
+                    marker=dict(color='black'),
+                    hovertemplate=f"Corte: {espessura_corte:g}mm<extra></extra>",
+                    showlegend=False
+                ))
+                curr_x += espessura_corte
             fig_nesting.add_trace(go.Bar(
                 y=[f"Barra {i+1}"], x=[p], orientation='h',
                 marker=dict(color=color_map[p], line=dict(color='black', width=1)),
@@ -207,7 +224,7 @@ if st.button("🚀 Iniciar Otimização IA") and st.session_state.demandas:
             fig_nesting.add_trace(go.Bar(
                 y=[f"Barra {i+1}"], x=[sobra], orientation='h',
                 marker=dict(color='rgba(200,200,200,0.3)', line=dict(color='red', width=1)),
-                hovertemplate=f"Sobra: {sobra}mm<extra></extra>",
+                hovertemplate=f"Sobra: {sobra:g}mm<extra></extra>",
                 showlegend=False
             ))
 
@@ -218,7 +235,7 @@ if st.button("🚀 Iniciar Otimização IA") and st.session_state.demandas:
         margin=dict(l=10, r=10, t=20, b=20),
         yaxis=dict(autorange="reversed")
     )
-    st.plotly_chart(fig_nesting, use_container_width=True)
+    st.plotly_chart(fig_nesting, width="stretch")
 
     # --- RESUMO DE OCUPAÇÃO ---
     st.write("### 📊 Eficiência de Preenchimento por Barra")
@@ -232,7 +249,7 @@ if st.button("🚀 Iniciar Otimização IA") and st.session_state.demandas:
     ))
     fig_ocupa.add_hline(y=100, line_dash="dash", line_color="black")
     fig_ocupa.update_layout(yaxis_title="Ocupação (%)", xaxis_title="Barras Utilizadas", yaxis=dict(range=[0,115]))
-    st.plotly_chart(fig_ocupa, use_container_width=True)
+    st.plotly_chart(fig_ocupa, width="stretch")
 
 elif not st.session_state.demandas:
     st.warning("Adicione peças na barra lateral para habilitar a otimização.")
